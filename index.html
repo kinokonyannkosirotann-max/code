@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CodeRoom</title>
+<style>
+:root{--bg:#0f1218;--p:#171c26;--b:#2a3242;--t:#e6e9ef;--m:#8a93a6;--a:#4f8cff;--ok:#3ecf8e;--ng:#ff5c6c}
+[data-theme=light]{--bg:#f4f6fa;--p:#fff;--b:#d8dde8;--t:#1b2130;--m:#667089;--a:#2563eb}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--t);font:14px system-ui,sans-serif}
+button,input,select,textarea{font:inherit;color:var(--t);background:var(--p);border:1px solid var(--b);border-radius:6px;padding:6px 10px}
+button{cursor:pointer}button:disabled{opacity:.4;cursor:default}
+button.pri{background:var(--a);border-color:var(--a);color:#fff}button.ng{color:var(--ng)}
+header{display:flex;gap:8px;align-items:center;padding:8px 12px;background:var(--p);border-bottom:1px solid var(--b)}
+header b{margin-right:auto}
+main{flex:1;display:flex;min-height:0}
+#files{width:160px;border-right:1px solid var(--b);padding:8px;overflow:auto;background:var(--p)}
+.f{display:flex;justify-content:space-between;padding:5px 8px;border-radius:6px;cursor:pointer;gap:4px}
+.f.on{background:var(--a);color:#fff}
+#code{flex:1;width:50%;resize:none;border:0;border-radius:0;background:var(--bg);font:13px/1.5 ui-monospace,Consolas,monospace;tab-size:2;outline:0}
+#pv{flex:1;width:50%;border:0;border-left:1px solid var(--b);background:#fff}
+.ov{position:fixed;inset:0;background:#0009;display:none;align-items:center;justify-content:center;z-index:100}
+.box{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:20px;width:min(380px,92vw);display:flex;flex-direction:column;gap:10px}
+#loader{z-index:200;flex-direction:column;gap:14px;color:#fff;text-align:center;padding:20px}
+.sp{width:42px;height:42px;border:4px solid #fff4;border-top-color:#fff;border-radius:50%;animation:r 1s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}
+#dock{position:fixed;right:12px;bottom:12px;width:310px;background:var(--p);border:1px solid var(--b);border-radius:10px;box-shadow:0 6px 24px #0006;z-index:50}
+.tabs{display:flex}.tabs button{flex:1;border:0;border-radius:0;padding:8px 2px}
+.tabs button.on{border-bottom:2px solid var(--a)}
+#dbody{height:310px;overflow-y:auto;padding:8px}
+.min #dbody{display:none}
+.pane{display:none;flex-direction:column;gap:6px}.pane.on{display:flex}
+.row{display:flex;gap:6px;align-items:center;justify-content:space-between}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}
+#cl{height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
+.msg{padding:5px 9px;border-radius:10px;max-width:85%;background:var(--bg);word-break:break-all}
+.msg.me{align-self:flex-end;background:var(--a);color:#fff}
+#toast{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--a);color:#fff;padding:8px 14px;border-radius:8px;z-index:300;display:none;max-width:90vw}
+#rv{display:none;width:100%;border-radius:6px;background:#000}
+small{color:var(--m)}
+@media(max-width:700px){#files{width:110px}main{flex-wrap:wrap}#code,#pv{width:100%;flex:none;height:50%}}
+</style>
+</head>
+<body>
+<header>
+  <b>CodeRoom</b><span id="me"></span>
+  <button id="th" title="ダーク/ライト">◐</button>
+  <button id="run" class="pri">▶ Run</button>
+  <button id="dep">Deploy</button>
+</header>
+<main>
+  <div id="files"></div>
+  <textarea id="code" spellcheck="false"></textarea>
+  <iframe id="pv" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe>
+</main>
+
+<div id="dock" class="min">
+  <div class="tabs">
+    <button data-t="on" class="on" title="オンライン">👥</button>
+    <button data-t="rq" title="申請">📩<span id="nrq"></span></button>
+    <button data-t="ch" title="チャット">💬<span id="nch"></span></button>
+    <button data-t="vc" title="通話">📞</button>
+    <button id="mn" title="小さくする">▁</button>
+  </div>
+  <div id="dbody">
+    <div class="pane on" id="p-on"><small>ログイン中…</small></div>
+    <div class="pane" id="p-rq"></div>
+    <div class="pane" id="p-ch">
+      <div id="fl" style="display:flex;gap:4px;flex-wrap:wrap"></div>
+      <div id="cl"></div>
+      <div class="row"><input id="ci" style="flex:1;min-width:0" placeholder="メッセージ"><button id="cs">送信</button></div>
+    </div>
+    <div class="pane" id="p-vc">
+      <label class="row"><span>通話を受け付ける</span><input type="checkbox" id="vo" checked></label>
+      <div class="row"><input id="cn" placeholder="相手の名前" style="flex:1;min-width:0"><button id="cb" class="pri">申請</button></div>
+      <label><input type="checkbox" id="ns" checked> ノイズキャンセル</label>
+      <div id="cst"><small>通話していません</small></div>
+      <div id="inc"></div>
+      <div class="row"><button id="mu" disabled>🎤 ミュート</button><button id="hu" class="ng" disabled>切断</button></div>
+      <div class="row"><select id="q"><option value="l">低 480p</option><option value="m" selected>中 720p</option><option value="h">高 1080p</option></select><button id="sh" disabled>🖥 画面共有</button></div>
+      <video id="rv" autoplay playsinline></video><audio id="ra" autoplay></audio>
+    </div>
+  </div>
+</div>
+
+<div id="loader" class="ov" style="display:flex"><div class="sp"></div><div>読み込み中…<br><small style="color:#ccc">サーバーが起きるまで少しかかることがあります</small></div></div>
+<div id="mreg" class="ov"><div class="box"><b>ユーザー名を登録</b><small>1〜16文字（英数字・日本語・_ -）。他の人と同じ名前は使えません</small><input id="rn" placeholder="名前"><div id="re" style="color:var(--ng)"></div><button id="rgo" class="pri">登録</button></div></div>
+<div id="mdep" class="ov"><div class="box"><b>Deploy</b><input id="dt" placeholder="タイトル"><input id="dn" placeholder="公開名（半角英数とハイフン）"><label><input type="checkbox" id="dc"> コードを他の人に見せる</label><div id="dr"></div><div class="row"><button onclick="show('#mdep',0)">閉じる</button><button id="dgo" class="pri">公開する</button></div></div></div>
+<div id="toast"></div>
+
+<script>
+// ===== 設定 =====
+const GAS_URL='https://script.google.com/macros/s/AKfycbw-Fz6OaNQQ3hxfNJbYs9m4TA36fhR0WJYpzthSr84W1YdX_POXlgW0AV_qtjM0usE/exec';
+const SERVER_URL='https://code-75zi.onrender.com'; // このHTMLをserver.js(Render)から配信するなら空のままでOK
+
+// ===== 共通 =====
+const $=s=>document.querySelector(s),esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const J={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},set:(k,v)=>localStorage.setItem(k,JSON.stringify(v))};
+const show=(id,on=1)=>$(id).style.display=on?'flex':'none';
+let tt;function toast(m){const e=$('#toast');e.textContent=m;e.style.display='block';clearTimeout(tt);tt=setTimeout(()=>e.style.display='none',3500)}
+
+// DeviceID（入った瞬間に作ってlocalStorageへ）
+let deviceId=localStorage.getItem('deviceId');
+if(!deviceId){const c='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#$%&*?^_';
+  deviceId=[...crypto.getRandomValues(new Uint32Array(32))].map(n=>c[n%c.length]).join('');localStorage.setItem('deviceId',deviceId)}
+
+// テーマ
+document.documentElement.dataset.theme=localStorage.theme||'dark';
+$('#th').onclick=()=>{const t=document.documentElement.dataset.theme=='dark'?'light':'dark';document.documentElement.dataset.theme=localStorage.theme=t};
+
+// GAS呼び出し（ロード画面つき）
+let busy=0;
+async function api(p){busy++;show('#loader');
+  try{const r=await fetch(GAS_URL,{method:'POST',body:JSON.stringify({...p,deviceId})});return await r.json()}
+  catch(e){return{ok:false,error:'通信エラー'}}
+  finally{if(--busy==0)show('#loader',0)}}
+
+// ===== ファイル・エディタ =====
+let files=J.get('files',{
+ 'index.html':'<h1>Hello</h1>\n<link rel="stylesheet" href="style.css">\n<script src="script.js"><\/script>\n',
+ 'style.css':'h1{color:tomato;cursor:pointer}',
+ 'script.js':'document.querySelector("h1").onclick=()=>alert("クリックした！");'});
+let cur=Object.keys(files)[0];
+const save=()=>J.set('files',files);
+function draw(){
+  $('#files').innerHTML='<button id="nf" style="width:100%;margin-bottom:6px">＋ 新規ファイル</button>'+
+    Object.keys(files).map(n=>`<div class="f ${n==cur?'on':''}" data-n="${esc(n)}"><span>${esc(n)}</span><span data-r="1" title="名前変更/削除">✎</span></div>`).join('');
+  $('#code').value=files[cur]??'';}
+$('#files').onclick=e=>{
+  const t=e.target,f=t.closest('.f');
+  if(t.id=='nf'){const n=(prompt('ファイル名（例: index.html / style.css / script.js）')||'').trim();if(n&&!(n in files)){files[n]='';cur=n;save();draw()}return}
+  if(!f)return;const n=f.dataset.n;
+  if(t.dataset.r){const m=prompt('新しい名前（空にして OK で削除）',n);if(m===null)return;const k=m.trim();
+    if(!k){if(Object.keys(files).length>1){delete files[n];cur=Object.keys(files)[0]}}
+    else if(k!=n&&!(k in files)){files[k]=files[n];delete files[n];cur=k}
+    save();draw();return}
+  cur=n;draw()};
+$('#code').oninput=e=>{files[cur]=e.target.value;save()}; // 書いた瞬間にlocalStorageへ
+$('#code').onkeydown=e=>{
+  if(e.key=='Tab'){e.preventDefault();document.execCommand('insertText',false,'  ')}
+  if(e.key=='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();run()}};
+
+// <link href=..> と <script src=..> をファイルの中身に置き換えて1つのHTMLにする
+function bundle(entry){
+  let h=files[entry]||'';
+  h=h.replace(/<link[^>]*href=["']([^"']+)["'][^>]*>/gi,(m,f)=>f in files?`<style>${files[f]}</style>`:m);
+  h=h.replace(/<script([^>]*?)src=["']([^"']+)["']([^>]*)>\s*<\/script>/gi,(m,a,f,b)=>f in files?`<script${a}${b}>${files[f].replace(/<\/script/gi,'<\\/script')}<\/script>`:m);
+  return h}
+const entryOf=()=>cur.endsWith('.html')?cur:'index.html';
+function run(){$('#pv').srcdoc=bundle(entryOf())}
+$('#run').onclick=run;
+
+// ===== Deploy =====
+$('#dep').onclick=()=>{const d=J.get('dep',{});$('#dt').value=d.title||'';$('#dn').value=d.name||'';$('#dc').checked=!!d.vis;$('#dr').textContent='';show('#mdep')};
+$('#dgo').onclick=async()=>{
+  const name=$('#dn').value.trim().toLowerCase(),title=$('#dt').value.trim(),vis=$('#dc').checked;
+  if(!/^[a-z0-9-]{2,30}$/.test(name))return $('#dr').textContent='公開名は半角英数とハイフンで2〜30文字';
+  const r=await api({action:'deploy',name,title,codeVisible:vis,html:bundle(entryOf()),source:vis?JSON.stringify(files):''});
+  if(!r.ok)return $('#dr').textContent=r.error;
+  J.set('dep',{name,title,vis});const u=(SERVER_URL||location.origin)+'/'+name;
+  $('#dr').innerHTML=`公開しました！<br><a href="${u}" target="_blank" style="color:var(--a)">${u}</a>`+(vis?`<br><a href="${u}/code" target="_blank" style="color:var(--a)">コード公開ページ</a>`:'')};
+
+// ===== ユーザー登録 =====
+let me='';
+async function init(){const r=await api({action:'me'});
+  if(r.ok&&r.name)login(r.name);else if(r.ok)show('#mreg');else toast(r.error+'（GAS_URLを確認）')}
+$('#rgo').onclick=async()=>{const r=await api({action:'register',name:$('#rn').value.trim()});r.ok?login(r.name):$('#re').textContent=r.error};
+$('#rn').onkeydown=e=>e.key=='Enter'&&!e.isComposing&&$('#rgo').click();
+function login(n){me=n;show('#mreg',0);$('#me').textContent='👤 '+n;connect()}
+
+// ===== ドック（オンライン/申請/チャット/通話）=====
+let sock,S={friends:[],pending:[],blocks:[]},online=[],logs={},unread={},chatWith=null;
+const em=(...a)=>sock?sock.emit(...a):toast('サーバーに未接続です');
+function tab(t){$('#dock').classList.remove('min');
+  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id=='p-'+t));
+  document.querySelectorAll('[data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t==t))}
+$('#mn').onclick=()=>$('#dock').classList.toggle('min');
+$('#dock').onclick=e=>{const d=e.target.dataset;
+  if(d.t)tab(d.t);if(d.fr)em('fr',{to:d.fr});if(d.ac)em('ac',{from:d.ac});if(d.bl)em('bl',{from:d.bl});
+  if(d.call){$('#cn').value=d.call;tab('vc');startCall()}
+  if(d.chat){chatWith=d.chat;unread[chatWith]=0;drawCh()}};
+function drawOn(){
+  $('#p-on').innerHTML=online.filter(u=>u.name!=me).map(u=>`<div class="row"><span><i class="dot"></i> ${esc(u.name)}</span><span>${S.friends.includes(u.name)?'<small>フレンド</small>':`<button data-fr="${esc(u.name)}">＋申請</button>`}${u.voice?` <button data-call="${esc(u.name)}">📞</button>`:''}</span></div>`).join('')||'<small>他にオンラインの人はいません</small>'}
+function drawRq(){
+  $('#p-rq').innerHTML=S.pending.map(n=>`<div class="row"><span>${esc(n)}</span><span><button class="pri" data-ac="${esc(n)}">承認</button> <button class="ng" data-bl="${esc(n)}">ブロック</button></span></div>`).join('')||'<small>届いている申請はありません</small>';
+  $('#nrq').textContent=S.pending.length||''}
+function drawCh(){
+  $('#fl').innerHTML=S.friends.map(n=>`<button data-chat="${esc(n)}" class="${n==chatWith?'pri':''}">${online.some(u=>u.name==n)?'🟢':'⚪'} ${esc(n)}${unread[n]?` (${unread[n]})`:''}</button>`).join('')||'<small>承認したフレンドとチャットできます</small>';
+  $('#cl').innerHTML=chatWith?(logs[chatWith]||[]).map(m=>`<div class="msg ${m.me?'me':''}">${esc(m.t)}</div>`).join(''):'';
+  $('#cl').scrollTop=1e9;
+  $('#nch').textContent=Object.values(unread).reduce((a,b)=>a+b,0)||''}
+$('#cs').onclick=()=>{const t=$('#ci').value.trim();if(!t||!chatWith)return;
+  em('chat',{to:chatWith,text:t},r=>{if(r&&!r.ok)return toast(r.error);(logs[chatWith]??=[]).push({t,me:true});drawCh()});$('#ci').value=''};
+$('#ci').onkeydown=e=>e.key=='Enter'&&!e.isComposing&&$('#cs').click();
+$('#vo').onchange=()=>em('voice',$('#vo').checked);
+
+function connect(){
+  const s=document.createElement('script');s.src=SERVER_URL+'/socket.io/socket.io.js';
+  s.onerror=()=>toast('サーバーに繋がりません（チャット・通話は使えません）');
+  s.onload=()=>{sock=io(SERVER_URL||undefined);
+    sock.on('connect',()=>sock.emit('login',{deviceId,voice:$('#vo').checked}));
+    sock.on('state',x=>{S=x;drawRq();drawCh();drawOn()});
+    sock.on('online',x=>{online=x;drawOn();drawCh()});
+    sock.on('toast',toast);
+    sock.on('chat',m=>{(logs[m.from]??=[]).push({t:m.text});if(chatWith!=m.from)unread[m.from]=(unread[m.from]||0)+1;drawCh()});
+    sock.on('call:incoming',onIncoming);sock.on('call:result',onResult);sock.on('sig',onSig);
+    sock.on('call:end',x=>{$('#inc').innerHTML='';if(x.from==peer){toast(x.from+' が切断しました');endCall(0)}})};
+  document.head.append(s)}
+
+// ===== ボイスチャット / 画面共有（WebRTC）=====
+const Q={l:{w:854,h:480,f:15,b:6e5},m:{w:1280,h:720,f:30,b:15e5},h:{w:1920,h:1080,f:30,b:4e6}};
+let pc,peer,local,polite,making,ignore,shareSender,shareTrack;
+const mic=()=>navigator.mediaDevices.getUserMedia({audio:{noiseSuppression:$('#ns').checked,echoCancellation:true,autoGainControl:true}});
+const setSt=t=>{$('#cst').innerHTML='<small>'+esc(t)+'</small>'};
+const btns=on=>{$('#mu').disabled=$('#sh').disabled=!on;$('#hu').disabled=false};
+
+async function startCall(){
+  const n=$('#cn').value.trim();
+  if(!n)return toast('相手の名前を入れてね');if(peer)return toast('通話中です');
+  try{local=await mic()}catch{return toast('マイクが使えません')}
+  peer=n;setSt(n+' に申請中…');btns(0);
+  em('call:req',{to:n},r=>{if(!r.ok){toast('通話できませんでした：'+r.error);cleanup()}})}
+$('#cb').onclick=startCall;
+
+function onIncoming({from}){
+  if(peer){em('call:answer',{to:from,accept:false});return}
+  tab('vc');toast(from+' から着信');
+  $('#inc').innerHTML=`<div class="row"><span>📞 ${esc(from)}</span><span><button class="pri" id="ya">出る</button> <button class="ng" id="na">拒否</button></span></div>`;
+  $('#na').onclick=()=>{$('#inc').innerHTML='';em('call:answer',{to:from,accept:false})};
+  $('#ya').onclick=async()=>{$('#inc').innerHTML='';if(peer)return;
+    try{local=await mic()}catch{em('call:answer',{to:from,accept:false});return toast('マイクが使えません')}
+    peer=from;polite=true;mkpc();em('call:answer',{to:from,accept:true})}}
+function onResult({from,accept}){
+  if(from!=peer)return;
+  if(!accept){toast(from+' が断りました');return cleanup()}
+  polite=false;mkpc()}
+
+function mkpc(){
+  pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});making=false;
+  local.getTracks().forEach(t=>pc.addTrack(t,local));
+  pc.onicecandidate=e=>e.candidate&&em('sig',{to:peer,data:{ice:e.candidate}});
+  pc.ontrack=e=>{const st=e.streams[0];
+    if(e.track.kind=='audio')$('#ra').srcObject=st;
+    else{$('#rv').srcObject=st;$('#rv').style.display='block';st.onremovetrack=()=>$('#rv').style.display='none'}};
+  pc.onnegotiationneeded=async()=>{try{making=true;await pc.setLocalDescription();em('sig',{to:peer,data:{sdp:pc.localDescription}})}finally{making=false}};
+  btns(1);setSt(peer+' と通話中')}
+async function onSig({data}){
+  if(!pc)return;
+  if(data.sdp){
+    const col=data.sdp.type=='offer'&&(making||pc.signalingState!='stable');
+    ignore=!polite&&col;if(ignore)return;
+    await pc.setRemoteDescription(data.sdp);
+    if(data.sdp.type=='offer'){await pc.setLocalDescription();em('sig',{to:peer,data:{sdp:pc.localDescription}})}
+  }else if(data.ice){try{await pc.addIceCandidate(data.ice)}catch(e){if(!ignore)console.warn(e)}}}
+
+function cleanup(){
+  stopShare();pc&&pc.close();pc=null;local&&local.getTracks().forEach(t=>t.stop());local=null;peer=null;
+  $('#rv').style.display='none';$('#rv').srcObject=null;$('#ra').srcObject=null;
+  $('#mu').disabled=$('#hu').disabled=$('#sh').disabled=true;$('#mu').textContent='🎤 ミュート';setSt('通話していません')}
+function endCall(send=1){if(send&&peer)em('call:end',{to:peer});cleanup()}
+$('#hu').onclick=()=>endCall();
+$('#mu').onclick=()=>{const t=local.getAudioTracks()[0];t.enabled=!t.enabled;$('#mu').textContent=t.enabled?'🎤 ミュート':'🔇 ミュート解除'};
+$('#ns').onchange=()=>local&&local.getAudioTracks()[0].applyConstraints({noiseSuppression:$('#ns').checked}).catch(()=>{});
+
+async function setQ(){
+  if(!shareTrack)return;const q=Q[$('#q').value];
+  await shareTrack.applyConstraints({width:q.w,height:q.h,frameRate:q.f}).catch(()=>{});
+  const p=shareSender.getParameters();if(!p.encodings||!p.encodings.length)p.encodings=[{}];
+  p.encodings[0].maxBitrate=q.b;shareSender.setParameters(p).catch(()=>{})}
+$('#q').onchange=setQ;
+$('#sh').onclick=async()=>{
+  if(shareTrack)return stopShare();
+  try{const st=await navigator.mediaDevices.getDisplayMedia({video:true});
+    shareTrack=st.getVideoTracks()[0];shareSender=pc.addTrack(shareTrack,st);
+    shareTrack.onended=stopShare;$('#sh').textContent='⏹ 共有を止める';setQ()}catch{}};
+function stopShare(){
+  if(!shareTrack)return;shareTrack.stop();try{pc&&pc.removeTrack(shareSender)}catch{}
+  shareTrack=shareSender=null;$('#sh').textContent='🖥 画面共有'}
+
+draw();run();init();
+</script>
+</body>
+</html>
