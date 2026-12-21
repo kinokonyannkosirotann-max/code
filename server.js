@@ -1,112 +1,282 @@
-// Render用サーバー。環境変数: GAS_URL（GASのウェブアプリURL）, SECRET（Code.gsと同じ文字列）
-const express = require('express'), http = require('http'), path = require('path');
-const { Server } = require('socket.io');
-const GAS = process.env.GAS_URL, SECRET = process.env.SECRET || '', PORT = process.env.PORT || 3000;
-const app = express(), srv = http.createServer(app), io = new Server(srv, { cors: { origin: '*' } });
+/****************************************************
+ * CodeRoom - リアルタイムサーバー（Render用）
+ *  - public/index.html を配信
+ *  - https://○○.onrender.com/公開名 で公開サイトを表示
+ *  - オンライン一覧 / チャット / 通話・画面共有の中継（WebSocket）
+ *
+ * Render の環境変数:
+ *   GAS_URL    = GASのウェブアプリURL
+ *   SERVER_KEY = GASの setup を実行したときにログに出たキー
+ ****************************************************/
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
 
-const gas = p => fetch(GAS, { method: 'POST', body: JSON.stringify({ ...p, secret: SECRET }) }).then(r => r.json());
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const PORT = process.env.PORT || 3000;
+const GAS_URL = process.env.GAS_URL || '';
+const SERVER_KEY = process.env.SERVER_KEY || '';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const SITE_CACHE_MS = 30 * 1000;   // 公開サイトを30秒キャッシュ（GASの負担を減らす）
+const RING_TIMEOUT_MS = 45 * 1000; // 45秒出なければ呼び出し終了
 
-// ===== ページ配信 =====
-app.get('/', (q, r) => r.sendFile(path.join(__dirname, 'index.html')));
-app.get('/favicon.ico', (q, r) => r.status(204).end());
+if (!GAS_URL || !SERVER_KEY) console.warn('⚠ 環境変数 GAS_URL と SERVER_KEY を設定してください');
 
-// 公開サイト： https://このサイト/デプロイ名
-app.get('/:name', async (q, r) => {
-  const d = await gas({ action: 'get', name: q.params.name }).catch(() => null);
-  if (!d || !d.ok) return r.status(404).send('見つかりません');
-  // sandbox：公開ページからIDE側のlocalStorage(DeviceID)を盗めないようにする大事な1行
-  r.set('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-modals allow-popups').type('html').send(d.html);
-});
-// コード公開ページ： https://このサイト/デプロイ名/code
-app.get('/:name/code', async (q, r) => {
-  const d = await gas({ action: 'get', name: q.params.name }).catch(() => null);
-  if (!d || !d.ok || !d.source) return r.status(404).send('コードは非公開です');
-  const f = JSON.parse(d.source);
-  r.type('html').send('<meta charset=utf-8><body style="font:14px monospace;background:#111;color:#eee">' +
-    Object.keys(f).map(n => `<h3>${esc(n)}</h3><pre>${esc(f[n])}</pre>`).join(''));
-});
+/* ---------- GAS 呼び出し ---------- */
+async function gas(action, data = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const res = await fetch(GAS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action, key: SERVER_KEY, ...data }),
+      redirect: 'follow',
+      signal: ctl.signal
+    });
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || 'GAS error');
+    return j.data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-// ===== フレンド情報（GASのシートに保存して再起動でも消えない）=====
-let db = { friends: {}, pending: {}, blocks: {} };
-const get = (k, n) => (db[k][n] ??= []);
-let timer;
-const persist = () => { clearTimeout(timer); timer = setTimeout(() => gas({ action: 'social_set', data: JSON.stringify(db) }).catch(() => {}), 3000); };
-gas({ action: 'social_get' }).then(r => { if (r.ok && r.data) db = { friends: {}, pending: {}, blocks: {}, ...JSON.parse(r.data) }; }).catch(() => {});
+/* ---------- HTTP ---------- */
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.webp': 'image/webp'
+};
+const siteCache = new Map();
 
-const users = new Map(); // name -> socket
-const calls = new Map(); // name -> 通話相手
-const st = n => ({ friends: get('friends', n), pending: get('pending', n), blocks: get('blocks', n) });
-const push = n => users.get(n)?.emit('state', st(n));
-const bcast = () => io.emit('online', [...users.entries()].map(([name, s]) => ({ name, voice: s.voice })));
-
-io.on('connection', s => {
-  let me = null;
-  const need = f => (...a) => me && f(...a);
-
-  s.on('login', async ({ deviceId, voice }) => {
-    const r = await gas({ action: 'me', deviceId }).catch(() => null); // 名前はGASで確認（なりすまし防止）
-    if (!r || !r.ok || !r.name) return s.emit('toast', 'ログインできません');
-    me = r.name; users.get(me)?.disconnect();
-    s.voice = voice !== false; users.set(me, s);
-    push(me); bcast();
+function sendJSON(res, obj) {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+function serveFile(res, file) {
+  fs.readFile(file, (err, buf) => {
+    if (err) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+    res.end(buf);
   });
-  s.on('voice', need(v => { s.voice = !!v; bcast(); }));
+}
 
-  // --- フレンド ---
-  s.on('fr', need(({ to }) => {
-    if (to === me || !users.has(to)) return s.emit('toast', 'その人は今オンラインではありません');
-    if (get('friends', me).includes(to)) return;
-    if (!get('blocks', to).includes(me)) { const p = get('pending', to); if (!p.includes(me)) p.push(me); push(to); persist(); }
-    s.emit('toast', to + ' にフレンド申請しました');
-  }));
-  s.on('ac', need(({ from }) => {
-    const p = get('pending', me), i = p.indexOf(from); if (i < 0) return;
-    p.splice(i, 1);
-    [[me, from], [from, me]].forEach(([a, b]) => { if (!get('friends', a).includes(b)) get('friends', a).push(b); });
-    push(me); push(from); persist();
-  }));
-  s.on('bl', need(({ from }) => {
-    const p = get('pending', me), i = p.indexOf(from); if (i >= 0) p.splice(i, 1);
-    if (!get('blocks', me).includes(from)) get('blocks', me).push(from);
-    push(me); persist();
-  }));
+const server = http.createServer(async (req, res) => {
+  let url, p;
+  try { url = new URL(req.url, 'http://x'); p = decodeURIComponent(url.pathname); }
+  catch (e) { res.writeHead(400); return res.end('Bad request'); }
 
-  // --- チャット（フレンドだけ）---
-  s.on('chat', need(({ to, text }, ack) => {
-    if (!get('friends', me).includes(to) || get('blocks', to).includes(me)) return ack?.({ ok: false, error: 'フレンドにだけ送れます' });
-    const t = users.get(to); if (!t) return ack?.({ ok: false, error: '相手はオフラインです' });
-    t.emit('chat', { from: me, text: String(text).slice(0, 500) }); ack?.({ ok: true });
-  }));
+  if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
 
-  // --- 通話 ---
-  s.on('call:req', need(({ to }, ack) => {
-    const t = users.get(to);
-    const err = !to || to === me ? '名前が違います'
-      : !t ? '相手がログインしていません'
-      : !t.voice ? '相手が通話をオフにしています'
-      : get('blocks', to).includes(me) ? '相手に通話できません'
-      : calls.has(to) ? '相手は通話中です' : null;
-    if (err) return ack({ ok: false, error: err });
-    t.emit('call:incoming', { from: me }); ack({ ok: true });
-  }));
-  s.on('call:answer', need(({ to, accept }) => {
-    users.get(to)?.emit('call:result', { from: me, accept });
-    if (accept) { calls.set(me, to); calls.set(to, me); }
-  }));
-  s.on('sig', need(({ to, data }) => calls.get(me) === to && users.get(to)?.emit('sig', { data }))); // WebRTCの中継
-  s.on('call:end', need(({ to }) => {
-    users.get(to)?.emit('call:end', { from: me });
-    if (calls.get(me) === to) { calls.delete(me); calls.delete(to); }
-  }));
+  // 公開サイトのデータ（キャッシュ付き）
+  const m = p.match(/^\/api\/site\/([a-z0-9_-]{3,30})$/);
+  if (m) {
+    const slug = m[1];
+    const c = siteCache.get(slug);
+    if (c && Date.now() - c.t < SITE_CACHE_MS && !url.searchParams.has('fresh')) return sendJSON(res, { ok: true, data: c.data });
+    try {
+      const data = await gas('getDeploy', { slug });
+      siteCache.set(slug, { t: Date.now(), data });
+      if (siteCache.size > 200) siteCache.delete(siteCache.keys().next().value);
+      return sendJSON(res, { ok: true, data });
+    } catch (e) {
+      return sendJSON(res, { ok: false, error: e.message });
+    }
+  }
 
-  s.on('disconnect', () => {
-    if (me && users.get(me) === s) {
-      const p = calls.get(me);
-      if (p) { users.get(p)?.emit('call:end', { from: me }); calls.delete(p); }
-      calls.delete(me); users.delete(me); bcast();
+  // public フォルダの静的ファイル
+  const file = path.join(PUBLIC_DIR, path.normalize(p));
+  if (file.startsWith(PUBLIC_DIR) && path.extname(file) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+    return serveFile(res, file);
+  }
+  // / や /公開名 は index.html（index.html 側で公開サイトを表示する）
+  serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
+});
+
+/* ---------- WebSocket ---------- */
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 256 * 1024 });
+const users = new Map(); // name -> session
+
+function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function emptyRel() { return { friends: new Set(), blocked: new Set(), blockedBy: new Set() }; }
+
+async function loadRel(u) {
+  try {
+    const r = await gas('server_relations', { name: u.name });
+    u.rel = { friends: new Set(r.friends), blocked: new Set(r.blocked), blockedBy: new Set(r.blockedBy) };
+  } catch (e) { console.error('relations', e.message); }
+}
+function blockedBetween(a, b) {
+  return a.rel.blocked.has(b.name) || a.rel.blockedBy.has(b.name);
+}
+function broadcastOnline() {
+  const all = [...users.values()].map(u => ({ name: u.name, inCall: !!u.callWith, allowCalls: u.allowCalls }));
+  for (const u of users.values()) {
+    send(u.ws, { type: 'online', users: all.filter(x => !u.rel.blockedBy.has(x.name)) });
+  }
+}
+function clearRing(caller) {
+  if (!caller) return;
+  clearTimeout(caller.ringTimer);
+  const callee = users.get(caller.calling);
+  if (callee && callee.ringFrom === caller.name) callee.ringFrom = null;
+  caller.calling = null;
+}
+function endCall(u, notify = true) {
+  if (u.callWith) {
+    const p = users.get(u.callWith);
+    if (p && p.callWith === u.name) { p.callWith = null; if (notify) send(p.ws, { type: 'call-ended', from: u.name }); }
+    u.callWith = null;
+  }
+  if (u.calling) {
+    const t = users.get(u.calling);
+    if (t && t.ringFrom === u.name) send(t.ws, { type: 'call-cancelled', from: u.name });
+    clearRing(u);
+  }
+  if (u.ringFrom) {
+    const c = users.get(u.ringFrom);
+    if (c && c.calling === u.name) { send(c.ws, { type: 'call-failed', to: u.name, reason: 'offline' }); clearRing(c); }
+    u.ringFrom = null;
+  }
+}
+
+wss.on('connection', ws => {
+  let me = null;
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', async raw => {
+    let m;
+    try { m = JSON.parse(raw); } catch (e) { return; }
+
+    if (!me) {
+      if (m.type !== 'hello') return;
+      try {
+        const who = await gas('server_whoami', { deviceId: String(m.deviceId || '') });
+        if (!who) { send(ws, { type: 'error', msg: 'ユーザー登録がまだです' }); return ws.close(); }
+        const old = users.get(who.name);
+        if (old) { endCall(old); send(old.ws, { type: 'kicked' }); old.ws.close(); }
+        me = { ws, name: who.name, allowCalls: m.allowCalls !== false, rel: emptyRel(), callWith: null, calling: null, ringFrom: null };
+        users.set(me.name, me);
+        await loadRel(me);
+        send(ws, { type: 'welcome', name: me.name });
+        broadcastOnline();
+      } catch (e) {
+        send(ws, { type: 'error', msg: 'ログインに失敗しました: ' + e.message });
+        ws.close();
+      }
+      return;
+    }
+    if (users.get(me.name) !== me) return; // 古い接続
+
+    switch (m.type) {
+      case 'settings':
+        me.allowCalls = m.allowCalls !== false;
+        broadcastOnline();
+        break;
+
+      case 'chat': {
+        const to = String(m.to || '');
+        const text = String(m.text || '').trim().slice(0, 1000);
+        if (!text) return;
+        if (!me.rel.friends.has(to)) return send(ws, { type: 'error', msg: 'フレンドとだけチャットできます' });
+        if (me.rel.blocked.has(to) || me.rel.blockedBy.has(to)) return send(ws, { type: 'error', msg: '送信できませんでした' });
+        const msg = { type: 'chat', from: me.name, to, text, time: Date.now() };
+        send(ws, msg);
+        const t = users.get(to);
+        if (t) send(t.ws, msg);
+        gas('server_saveChat', msg).catch(e => console.error('saveChat', e.message));
+        break;
+      }
+
+      case 'relations-changed': {
+        await loadRel(me);
+        const t = users.get(String(m.other || ''));
+        if (t) {
+          await loadRel(t);
+          send(t.ws, { type: 'relations-changed', from: me.name });
+          if (blockedBetween(me, t) && me.callWith === t.name) endCall(me);
+        }
+        broadcastOnline();
+        break;
+      }
+
+      case 'call-request': {
+        const to = String(m.to || '');
+        const t = users.get(to);
+        const fail = reason => send(ws, { type: 'call-failed', to, reason });
+        if (me.callWith || me.calling) return fail('you-busy');
+        if (to === me.name) return fail('self');
+        if (!t) return fail('offline');
+        if (blockedBetween(me, t)) return fail('unavailable');
+        if (!t.allowCalls) return fail('off');
+        if (t.callWith || t.ringFrom || t.calling) return fail('busy');
+        me.calling = t.name;
+        t.ringFrom = me.name;
+        me.ringTimer = setTimeout(() => {
+          if (me.calling === t.name) {
+            send(ws, { type: 'call-failed', to: t.name, reason: 'no-answer' });
+            send(t.ws, { type: 'call-cancelled', from: me.name });
+            clearRing(me);
+          }
+        }, RING_TIMEOUT_MS);
+        send(t.ws, { type: 'call-incoming', from: me.name });
+        break;
+      }
+
+      case 'call-cancel': {
+        const t = users.get(String(m.to || ''));
+        if (t && me.calling === t.name) { send(t.ws, { type: 'call-cancelled', from: me.name }); clearRing(me); }
+        break;
+      }
+
+      case 'call-response': {
+        const c = users.get(String(m.to || ''));
+        if (!c || c.calling !== me.name) return send(ws, { type: 'call-ended', from: String(m.to || '') });
+        clearRing(c);
+        if (m.accept) {
+          c.callWith = me.name;
+          me.callWith = c.name;
+          send(c.ws, { type: 'call-accepted', from: me.name });
+          broadcastOnline();
+        } else {
+          send(c.ws, { type: 'call-declined', from: me.name });
+        }
+        break;
+      }
+
+      case 'signal': {
+        const to = String(m.to || '');
+        if (me.callWith !== to) return;
+        const t = users.get(to);
+        if (t) send(t.ws, { type: 'signal', from: me.name, data: m.data });
+        break;
+      }
+
+      case 'call-end':
+        endCall(me);
+        broadcastOnline();
+        break;
+    }
+  });
+
+  ws.on('close', () => {
+    if (me && users.get(me.name) === me) {
+      endCall(me);
+      users.delete(me.name);
+      broadcastOnline();
     }
   });
 });
 
-srv.listen(PORT, () => console.log('listening', PORT));
+// 切れた接続のお掃除
+setInterval(() => {
+  wss.clients.forEach(ws => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+server.listen(PORT, () => console.log('CodeRoom server on :' + PORT));
